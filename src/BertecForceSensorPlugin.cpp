@@ -83,8 +83,9 @@ void BertecForceSensor::init(mc_control::MCGlobalController & controller, const 
     stale_ = true;
     stale_warned_ = true;
     mc_rtc::log::warning(
-        "[BertecForceSensor] Initial connection on {} failed ({}); background auto-reconnect enabled.",
-        port_, e.what());
+        "[BertecForceSensor] Initial connection on {} failed ({}); background auto-reconnect enabled. "
+        "Detected serial devices: {}",
+        port_, e.what(), bertec::BertecAM6817::diagnoseUsbSerialDevices());
     device_->startAsync(static_cast<std::size_t>(std::max(0, tare_samples_)));
   }
 

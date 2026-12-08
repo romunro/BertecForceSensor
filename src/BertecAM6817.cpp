@@ -163,35 +163,166 @@ BertecAM6817::~BertecAM6817()
   close();
 }
 
+namespace
+{
+std::string toLowerCopy(std::string s)
+{
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return s;
+}
+
+std::string readTrimmedFile(const std::filesystem::path & p)
+{
+  std::ifstream ifs(p);
+  std::string line;
+  if(!ifs || !std::getline(ifs, line))
+  {
+    return {};
+  }
+  const auto first = line.find_first_not_of(" \t\r\n");
+  if(first == std::string::npos)
+  {
+    return {};
+  }
+  const auto last = line.find_last_not_of(" \t\r\n");
+  return line.substr(first, last - first + 1);
+}
+
+struct UsbTtyInfo
+{
+  std::string dev_path;
+  std::string manufacturer;
+  std::string product;
+  std::string vid;
+  std::string pid;
+  bool rw_ok = false;
+};
+
+UsbTtyInfo inspectTtyDevice(const std::string & dev_path)
+{
+  UsbTtyInfo info;
+  info.dev_path = dev_path;
+  info.rw_ok = (::access(dev_path.c_str(), R_OK | W_OK) == 0);
+
+  std::error_code ec;
+  const auto canon = std::filesystem::weakly_canonical(dev_path, ec);
+  const auto tty_name = (ec ? std::filesystem::path(dev_path) : canon).filename().string();
+  if(tty_name.empty())
+  {
+    return info;
+  }
+
+  std::filesystem::path sys_dev = std::filesystem::path("/sys/class/tty") / tty_name / "device";
+  if(!std::filesystem::exists(sys_dev, ec))
+  {
+    sys_dev = std::filesystem::path("/sys/bus/usb-serial/devices") / tty_name;
+  }
+  if(!std::filesystem::exists(sys_dev, ec))
+  {
+    return info;
+  }
+
+  auto cur = std::filesystem::canonical(sys_dev, ec);
+  if(ec)
+  {
+    cur = sys_dev;
+  }
+  for(int depth = 0; depth < 5 && !cur.empty(); ++depth)
+  {
+    if(info.manufacturer.empty())
+    {
+      info.manufacturer = readTrimmedFile(cur / "manufacturer");
+    }
+    if(info.product.empty())
+    {
+      info.product = readTrimmedFile(cur / "product");
+    }
+    if(info.vid.empty())
+    {
+      info.vid = readTrimmedFile(cur / "idVendor");
+    }
+    if(info.pid.empty())
+    {
+      info.pid = readTrimmedFile(cur / "idProduct");
+    }
+    if(!info.manufacturer.empty() && !info.product.empty() && !info.vid.empty())
+    {
+      break;
+    }
+    const auto parent = cur.parent_path();
+    if(parent == cur)
+    {
+      break;
+    }
+    cur = parent;
+  }
+  return info;
+}
+
+bool isBertecUsbInfo(const UsbTtyInfo & info)
+{
+  const auto mfg = toLowerCopy(info.manufacturer);
+  const auto prod = toLowerCopy(info.product);
+  return mfg.find("bertec") != std::string::npos ||
+         prod.find("am68") != std::string::npos ||
+         prod.find("bertec") != std::string::npos;
+}
+} // namespace
+
+std::string BertecAM6817::diagnoseUsbSerialDevices()
+{
+  std::error_code ec;
+  std::vector<std::string> candidates;
+  if(std::filesystem::exists("/dev", ec))
+  {
+    for(const auto & entry : std::filesystem::directory_iterator("/dev", ec))
+    {
+      const auto name = entry.path().filename().string();
+      if(name.rfind("ttyUSB", 0) == 0 || name.rfind("ttyACM", 0) == 0)
+      {
+        candidates.push_back(entry.path().string());
+      }
+    }
+  }
+  std::sort(candidates.begin(), candidates.end());
+  if(candidates.empty())
+  {
+    return "no /dev/ttyUSB* or /dev/ttyACM* devices found";
+  }
+
+  std::ostringstream oss;
+  for(std::size_t i = 0; i < candidates.size(); ++i)
+  {
+    if(i > 0)
+    {
+      oss << "; ";
+    }
+    const auto info = inspectTtyDevice(candidates[i]);
+    oss << info.dev_path << " [vid:pid=" << (info.vid.empty() ? "?" : info.vid) << ":"
+        << (info.pid.empty() ? "?" : info.pid)
+        << ", mfg=\"" << info.manufacturer << "\", prod=\"" << info.product << "\", "
+        << (info.rw_ok ? "rw" : "NO_RW_PERM") << "]";
+  }
+  return oss.str();
+}
+
 std::string BertecAM6817::resolveDevicePath() const
 {
   std::error_code ec;
 
-  // 1. If configured port exists and is explicitly a Bertec AM6817 device, use it
-  auto is_bertec_tty = [](const std::string & dev_path) -> bool {
-    std::error_code local_ec;
-    if(!std::filesystem::exists(dev_path, local_ec))
-    {
-      return false;
-    }
-    const auto canon = std::filesystem::weakly_canonical(dev_path, local_ec);
-    const auto tty_name = (local_ec ? std::filesystem::path(dev_path) : canon).filename().string();
-    std::ifstream prod("/sys/bus/usb-serial/devices/" + tty_name + "/../../product");
-    std::string line;
-    if(prod && std::getline(prod, line) && line.find("AM6817") != std::string::npos)
-    {
-      return true;
-    }
-    return false;
-  };
-
-  if(!port_.empty() && port_ != "auto" && is_bertec_tty(port_))
+  // 1. If configured port exists and matches Bertec/AM68 in sysfs, use it
+  if(!port_.empty() && port_ != "auto" && std::filesystem::exists(port_, ec))
   {
-    const auto canon = std::filesystem::weakly_canonical(port_, ec);
-    return ec ? port_ : canon.string();
+    const auto info = inspectTtyDevice(port_);
+    if(isBertecUsbInfo(info))
+    {
+      const auto canon = std::filesystem::weakly_canonical(port_, ec);
+      return ec ? port_ : canon.string();
+    }
   }
 
-  // 2. Check /dev/serial/by-id symlink for Bertec AM6817-E
+  // 2. Check /dev/serial/by-id symlinks (case-insensitive match for bertec or am68)
   if(std::filesystem::exists(kBertecByIdPath, ec))
   {
     const auto canon = std::filesystem::weakly_canonical(kBertecByIdPath, ec);
@@ -201,8 +332,8 @@ std::string BertecAM6817::resolveDevicePath() const
   {
     for(const auto & entry : std::filesystem::directory_iterator("/dev/serial/by-id", ec))
     {
-      const auto name = entry.path().filename().string();
-      if(name.find("Bertec") != std::string::npos || name.find("AM6817") != std::string::npos)
+      const auto name = toLowerCopy(entry.path().filename().string());
+      if(name.find("bertec") != std::string::npos || name.find("am68") != std::string::npos)
       {
         const auto canon = std::filesystem::weakly_canonical(entry.path(), ec);
         return ec ? entry.path().string() : canon.string();
@@ -210,24 +341,43 @@ std::string BertecAM6817::resolveDevicePath() const
     }
   }
 
-  // 3. Scan /sys/bus/usb-serial/devices/ttyUSB* for product "AM6817"
-  if(std::filesystem::exists("/sys/bus/usb-serial/devices", ec))
+  // 3. Scan /dev/ttyUSB* and /sys/class/tty/ttyUSB* walking parent USB descriptors
+  std::vector<std::string> tty_devs;
+  if(std::filesystem::exists("/dev", ec))
   {
-    for(const auto & entry : std::filesystem::directory_iterator("/sys/bus/usb-serial/devices", ec))
+    for(const auto & entry : std::filesystem::directory_iterator("/dev", ec))
     {
-      const auto tty_name = entry.path().filename().string();
-      const std::string candidate = "/dev/" + tty_name;
-      if(is_bertec_tty(candidate))
+      const auto name = entry.path().filename().string();
+      if(name.rfind("ttyUSB", 0) == 0)
       {
-        return candidate;
+        tty_devs.push_back(entry.path().string());
       }
     }
   }
+  std::sort(tty_devs.begin(), tty_devs.end());
 
-  // 4. Fallback to configured port if it exists
+  std::string ftdi_fallback;
+  for(const auto & dev : tty_devs)
+  {
+    const auto info = inspectTtyDevice(dev);
+    if(isBertecUsbInfo(info))
+    {
+      return dev;
+    }
+    if(ftdi_fallback.empty() && info.vid == "0403" && info.pid == "6001")
+    {
+      ftdi_fallback = dev;
+    }
+  }
+
+  // 4. Fallback to configured port if it exists, otherwise first FTDI 0403:6001 device
   if(!port_.empty() && port_ != "auto" && std::filesystem::exists(port_, ec))
   {
     return port_;
+  }
+  if(!ftdi_fallback.empty())
+  {
+    return ftdi_fallback;
   }
   return port_.empty() ? "/dev/ttyUSB0" : port_;
 }

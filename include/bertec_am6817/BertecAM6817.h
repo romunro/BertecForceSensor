@@ -138,6 +138,9 @@ public:
   /** Read FTDI latency_timer in ms from sysfs, or -1 if unavailable. */
   int latencyTimerMs() const;
 
+  /** Return a one-line diagnostic summary of visible /dev/ttyUSB* devices and permissions. */
+  static std::string diagnoseUsbSerialDevices();
+
 private:
   std::string resolveDevicePath() const;
   void closeFdOnly() noexcept;
