@@ -478,6 +478,7 @@ CalibrationData BertecAM6817::readCalibration()
 void BertecAM6817::startStream()
 {
   stopStream();
+  clearQueue();
   has_prev_seq_ = false;
   if(::write(fd_, kCmdStartStream, sizeof(kCmdStartStream)) != sizeof(kCmdStartStream))
   {
@@ -720,6 +721,7 @@ void BertecAM6817::requestTare(std::size_t n_samples)
   tare_accum_.fill(0.0);
   tare_total_ = n_samples;
   tare_remaining_ = n_samples;
+  sample_queue_.clear();
 }
 
 bool BertecAM6817::isTaring() const noexcept
@@ -732,6 +734,75 @@ Sample BertecAM6817::latestSample() const
 {
   std::lock_guard<std::mutex> lock(data_mutex_);
   return latest_;
+}
+
+void BertecAM6817::setQueueCapacity(std::size_t capacity)
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  queue_capacity_ = capacity;
+  if(queue_capacity_ == 0)
+  {
+    sample_queue_.clear();
+    return;
+  }
+  while(sample_queue_.size() > queue_capacity_)
+  {
+    sample_queue_.pop_front();
+    ++discarded_samples_;
+  }
+}
+
+std::size_t BertecAM6817::queuedSamples() const noexcept
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return sample_queue_.size();
+}
+
+uint64_t BertecAM6817::discardedSamples() const noexcept
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return discarded_samples_;
+}
+
+void BertecAM6817::clearQueue() noexcept
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  sample_queue_.clear();
+}
+
+bool BertecAM6817::popNextSample(Sample & out, std::size_t max_backlog)
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  if(sample_queue_.empty())
+  {
+    return false;
+  }
+  if(max_backlog > 0)
+  {
+    while(sample_queue_.size() > max_backlog)
+    {
+      sample_queue_.pop_front();
+      ++discarded_samples_;
+    }
+  }
+  out = sample_queue_.front();
+  sample_queue_.pop_front();
+  return true;
+}
+
+std::vector<Sample> BertecAM6817::popSamples(std::size_t max_samples)
+{
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  const std::size_t n =
+      (max_samples == 0 || max_samples > sample_queue_.size()) ? sample_queue_.size() : max_samples;
+  std::vector<Sample> out;
+  out.reserve(n);
+  for(std::size_t i = 0; i < n; ++i)
+  {
+    out.push_back(sample_queue_.front());
+    sample_queue_.pop_front();
+  }
+  return out;
 }
 
 bool BertecAM6817::tryReconnect()
@@ -803,11 +874,12 @@ void BertecAM6817::readerLoop()
       {
         // Close fd immediately so Linux releases the ttyUSB minor node before the cable is plugged back in
         stream_healthy_.store(false);
+        clearQueue();
         closeFdOnly();
         continue;
       }
 
-      // Drain all available bytes from the kernel buffer so we never fall behind
+      // Drain all available bytes from the kernel buffer and push every decoded frame to the FIFO queue
       drainAvailableNonBlocking();
       const auto now = std::chrono::steady_clock::now();
 
@@ -856,14 +928,27 @@ void BertecAM6817::readerLoop()
         }
 
         ++count;
-        newest.seq = seq;
-        newest.raw = raw;
-        newest.wrench = wrench;
-        newest.sample_count = count;
-        newest.dropped_frames = dropped;
-        newest.corrupted_frames = corrupted;
-        newest.reconnect_count = reconnects;
-        newest.timestamp = now;
+        Sample sample{};
+        sample.seq = seq;
+        sample.raw = raw;
+        sample.wrench = wrench;
+        sample.sample_count = count;
+        sample.dropped_frames = dropped;
+        sample.corrupted_frames = corrupted;
+        sample.reconnect_count = reconnects;
+        sample.timestamp = now;
+
+        if(queue_capacity_ > 0)
+        {
+          while(sample_queue_.size() >= queue_capacity_)
+          {
+            sample_queue_.pop_front();
+            ++discarded_samples_;
+          }
+          sample_queue_.push_back(sample);
+        }
+
+        newest = sample;
         got_any = true;
       }
 
@@ -876,6 +961,7 @@ void BertecAM6817::readerLoop()
     catch(...)
     {
       stream_healthy_.store(false);
+      clearQueue();
       closeFdOnly();
       if(!running_.load())
       {

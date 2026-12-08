@@ -6,6 +6,8 @@
 #include <SpaceVecAlg/SpaceVecAlg>
 #include <Eigen/Core>
 
+#include <chrono>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -42,15 +44,20 @@ private:
   bool inject_to_robot_sensor_ = true;
   bool log_raw_ = false;
   bool enable_gui_ = true;
+  bool preserve_all_frames_ = true;
+  std::size_t max_queue_backlog_ = 20;
 
   bool connected_ = false;
   bool stale_ = true;
   bool stale_warned_ = false;
   double sample_age_ms_ = 0.0;
+  std::chrono::steady_clock::time_point last_sample_timestamp_{};
   sva::ForceVecd wrench_ = sva::ForceVecd::Zero();
   uint64_t sample_count_ = 0;
   uint64_t dropped_frames_ = 0;
   uint64_t corrupted_frames_ = 0;
+  uint64_t queued_samples_ = 0;
+  uint64_t discarded_samples_ = 0;
   Eigen::VectorXd raw_adc_ = Eigen::VectorXd::Zero(8);
 };
 

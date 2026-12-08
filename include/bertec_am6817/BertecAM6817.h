@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -104,6 +105,33 @@ public:
   /** Thread-safe snapshot of the most recent sample. */
   Sample latestSample() const;
 
+  /**
+   * @brief Configure bounded FIFO queue capacity for async streaming (default: 4096 frames).
+   * Set to 0 to disable queueing (only latestSample() is updated).
+   */
+  void setQueueCapacity(std::size_t capacity);
+
+  /** Current number of unread 1 kHz frames waiting in the FIFO queue. */
+  std::size_t queuedSamples() const noexcept;
+
+  /** Total frames discarded from the FIFO queue due to capacity or backlog trimming. */
+  uint64_t discardedSamples() const noexcept;
+
+  /** Clear all unread samples in the FIFO queue (does not affect latestSample()). */
+  void clearQueue() noexcept;
+
+  /**
+   * @brief Pop the oldest unread 1 kHz frame in strict chronological hardware order (FIFO).
+   * @param out Populated with the popped sample when returning true.
+   * @param max_backlog If > 0 and queue depth exceeds max_backlog before popping, oldest
+   *        excess frames are trimmed down to max_backlog so latency stays bounded.
+   * @return true if a frame was popped, false if the queue was empty.
+   */
+  bool popNextSample(Sample & out, std::size_t max_backlog = 0);
+
+  /** Drain up to max_samples queued frames in chronological order (0 = drain all). */
+  std::vector<Sample> popSamples(std::size_t max_samples = 0);
+
   const CalibrationData & calibration() const noexcept { return calibration_; }
   const DeviceInfo & info() const noexcept { return info_; }
 
@@ -137,6 +165,9 @@ private:
   bool has_baseline_ = false;
   std::size_t initial_tare_samples_ = 0;
   Sample latest_{};
+  std::size_t queue_capacity_ = 4096;
+  std::deque<Sample> sample_queue_;
+  uint64_t discarded_samples_ = 0;
   bool has_prev_seq_ = false;
   uint8_t prev_seq_ = 0;
 

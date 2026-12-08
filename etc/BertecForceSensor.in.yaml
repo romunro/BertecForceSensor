@@ -32,5 +32,12 @@ max_range_multiplier: 3.0
 # Also log the 8 raw 16-bit ADC channels as <sensor_name>_raw
 log_raw: false
 
+# Consume 1 kHz frames via a bounded FIFO queue (true) instead of dropping intermediate frames
+# during USB micro-batches (false). Preserves transient impact peaks without ZOH flat-spots.
+preserve_all_frames: true
+
+# Maximum queued 1 kHz frames before trimming oldest frames to bound latency (0 = unlimited up to 4096)
+max_queue_backlog: 20
+
 # Expose live readings and a "Tare" button under Plugins -> BertecForceSensor in the GUI
 gui: true
