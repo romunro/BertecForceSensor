@@ -356,7 +356,6 @@ std::string BertecAM6817::resolveDevicePath() const
   }
   std::sort(tty_devs.begin(), tty_devs.end());
 
-  std::string ftdi_fallback;
   for(const auto & dev : tty_devs)
   {
     const auto info = inspectTtyDevice(dev);
@@ -364,22 +363,10 @@ std::string BertecAM6817::resolveDevicePath() const
     {
       return dev;
     }
-    if(ftdi_fallback.empty() && info.vid == "0403" && info.pid == "6001")
-    {
-      ftdi_fallback = dev;
-    }
   }
 
-  // 4. Fallback to configured port if it exists, otherwise first FTDI 0403:6001 device
-  if(!port_.empty() && port_ != "auto" && std::filesystem::exists(port_, ec))
-  {
-    return port_;
-  }
-  if(!ftdi_fallback.empty())
-  {
-    return ftdi_fallback;
-  }
-  return port_.empty() ? "/dev/ttyUSB0" : port_;
+  // No verified Bertec / AM68 device found — refuse to fall back to arbitrary serial ports
+  return "";
 }
 
 std::string BertecAM6817::activePort() const
@@ -406,6 +393,10 @@ void BertecAM6817::open()
   }
 
   const std::string resolved = resolveDevicePath();
+  if(resolved.empty())
+  {
+    throw std::runtime_error("No Bertec AM6817 USB device found (refusing to open non-Bertec serial port)");
+  }
   fd_ = ::open(resolved.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
   if(fd_ < 0)
   {
