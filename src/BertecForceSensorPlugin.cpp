@@ -42,9 +42,15 @@ void BertecForceSensor::init(mc_control::MCGlobalController & controller, const 
   inject_to_robot_sensor_ = config("inject_to_robot_sensor", true);
   log_raw_ = config("log_raw", false);
   enable_gui_ = config("gui", true);
+  preserve_all_frames_ = config("preserve_all_frames", true);
+  max_queue_backlog_ = static_cast<std::size_t>(std::max(0, config("max_queue_backlog", 20)));
 
   device_ = std::make_unique<bertec::BertecAM6817>(port_);
   device_->setMaxRangeMultiplier(max_range_multiplier_);
+  if(!preserve_all_frames_)
+  {
+    device_->setQueueCapacity(0);
+  }
   try
   {
     device_->open();
@@ -106,6 +112,12 @@ void BertecForceSensor::before(mc_control::MCGlobalController & controller)
   updateWrench();
 
   auto & ctl = controller.controller();
+  if(!ctl.datastore().has(datastore_prefix_ + "::wrench") ||
+     !ctl.datastore().has(datastore_prefix_ + "::connected") ||
+     !ctl.datastore().has(datastore_prefix_ + "::stale"))
+  {
+    registerDatastore(controller);
+  }
   ctl.datastore().assign<sva::ForceVecd>(datastore_prefix_ + "::wrench", wrench_);
   ctl.datastore().assign<bool>(datastore_prefix_ + "::connected", connected_ && !stale_);
   ctl.datastore().assign<bool>(datastore_prefix_ + "::stale", stale_);
@@ -149,12 +161,31 @@ void BertecForceSensor::updateWrench()
     return;
   }
 
-  const auto s = device_->latestSample();
-  sample_count_ = s.sample_count;
-  dropped_frames_ = s.dropped_frames;
-  corrupted_frames_ = s.corrupted_frames;
+  bertec::Sample s{};
+  bool has_new_sample = false;
+  if(preserve_all_frames_)
+  {
+    has_new_sample = device_->popNextSample(s, max_queue_backlog_);
+    queued_samples_ = static_cast<uint64_t>(device_->queuedSamples());
+    discarded_samples_ = device_->discardedSamples();
+  }
+  else
+  {
+    s = device_->latestSample();
+    has_new_sample = (s.sample_count > 0);
+    queued_samples_ = 0;
+    discarded_samples_ = 0;
+  }
 
-  if(s.sample_count == 0)
+  if(has_new_sample)
+  {
+    sample_count_ = s.sample_count;
+    dropped_frames_ = s.dropped_frames;
+    corrupted_frames_ = s.corrupted_frames;
+    last_sample_timestamp_ = s.timestamp;
+  }
+
+  if(sample_count_ == 0)
   {
     connected_ = false;
     stale_ = true;
@@ -166,7 +197,7 @@ void BertecForceSensor::updateWrench()
   }
 
   const auto now = std::chrono::steady_clock::now();
-  sample_age_ms_ = std::chrono::duration<double, std::milli>(now - s.timestamp).count();
+  sample_age_ms_ = std::chrono::duration<double, std::milli>(now - last_sample_timestamp_).count();
 
   const bool healthy = device_->isStreamHealthy() &&
                        (watchdog_timeout_ms_ <= 0.0 || sample_age_ms_ <= watchdog_timeout_ms_);
@@ -197,13 +228,16 @@ void BertecForceSensor::updateWrench()
   connected_ = true;
   stale_ = false;
 
-  wrench_ = sva::ForceVecd(Eigen::Vector3d(s.wrench[3], s.wrench[4], s.wrench[5]),
-                           Eigen::Vector3d(s.wrench[0], s.wrench[1], s.wrench[2]));
-  if(log_raw_)
+  if(has_new_sample)
   {
-    for(Eigen::Index i = 0; i < 8; ++i)
+    wrench_ = sva::ForceVecd(Eigen::Vector3d(s.wrench[3], s.wrench[4], s.wrench[5]),
+                             Eigen::Vector3d(s.wrench[0], s.wrench[1], s.wrench[2]));
+    if(log_raw_)
     {
-      raw_adc_(i) = static_cast<double>(s.raw[static_cast<std::size_t>(i)]);
+      for(Eigen::Index i = 0; i < 8; ++i)
+      {
+        raw_adc_(i) = static_cast<double>(s.raw[static_cast<std::size_t>(i)]);
+      }
     }
   }
 }
@@ -241,6 +275,8 @@ void BertecForceSensor::addLog(mc_control::MCGlobalController & controller)
   logger.addLogEntry(sensor_name_ + "_sample_count", [this]() { return sample_count_; });
   logger.addLogEntry(sensor_name_ + "_dropped_frames", [this]() { return dropped_frames_; });
   logger.addLogEntry(sensor_name_ + "_corrupted_frames", [this]() { return corrupted_frames_; });
+  logger.addLogEntry(sensor_name_ + "_queued_samples", [this]() { return queued_samples_; });
+  logger.addLogEntry(sensor_name_ + "_discarded_samples", [this]() { return discarded_samples_; });
   logger.addLogEntry(sensor_name_ + "_age_ms", [this]() { return sample_age_ms_; });
   logger.addLogEntry(sensor_name_ + "_stale", [this]() { return stale_; });
   if(log_raw_)
