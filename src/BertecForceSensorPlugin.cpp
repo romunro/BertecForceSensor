@@ -68,13 +68,12 @@ void BertecForceSensor::init(mc_control::MCGlobalController & controller, const 
     mc_rtc::log::success("[BertecForceSensor] Connected to {} (model: {}, serial: {}, rate: {} Hz)",
                          device_->activePort(), cal.model, info.serial, info.sample_rate_hz);
 
+    device_->startAsync(static_cast<std::size_t>(std::max(0, tare_samples_)));
     if(tare_samples_ > 0)
     {
-      mc_rtc::log::info("[BertecForceSensor] Taring over {} samples...", tare_samples_);
-      device_->tareBlocking(static_cast<std::size_t>(tare_samples_));
+      mc_rtc::log::info("[BertecForceSensor] Requesting non-blocking async tare over {} samples...", tare_samples_);
+      device_->requestTare(static_cast<std::size_t>(tare_samples_));
     }
-
-    device_->startAsync();
     connected_ = true;
     stale_ = false;
   }
