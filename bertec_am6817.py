@@ -79,13 +79,69 @@ class BertecAM6817:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
+    @staticmethod
+    def _is_bertec_tty(dev_path: str) -> bool:
+        if not os.path.exists(dev_path):
+            return False
+        tty_name = os.path.basename(os.path.realpath(dev_path))
+        sys_dev = os.path.join("/sys/class/tty", tty_name, "device")
+        if not os.path.exists(sys_dev):
+            sys_dev = os.path.join("/sys/bus/usb-serial/devices", tty_name)
+        if not os.path.exists(sys_dev):
+            return False
+
+        cur = os.path.realpath(sys_dev)
+        mfg = ""
+        prod = ""
+        for _ in range(5):
+            for fname, attr in (("manufacturer", "mfg"), ("product", "prod")):
+                fpath = os.path.join(cur, fname)
+                if os.path.isfile(fpath):
+                    try:
+                        with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                            val = f.read().strip().lower()
+                        if attr == "mfg" and not mfg:
+                            mfg = val
+                        elif attr == "prod" and not prod:
+                            prod = val
+                    except OSError:
+                        pass
+            if mfg and prod:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+        return ("bertec" in mfg) or ("am68" in prod) or ("bertec" in prod)
+
+    def _resolve_device_path(self) -> str:
+        if self.port and self.port != "auto" and self._is_bertec_tty(self.port):
+            return os.path.realpath(self.port)
+
+        by_id_dir = "/dev/serial/by-id"
+        if os.path.isdir(by_id_dir):
+            for name in sorted(os.listdir(by_id_dir)):
+                low = name.lower()
+                if "bertec" in low or "am68" in low:
+                    return os.path.realpath(os.path.join(by_id_dir, name))
+
+        for name in sorted(os.listdir("/dev")):
+            if name.startswith("ttyUSB"):
+                cand = os.path.join("/dev", name)
+                if self._is_bertec_tty(cand):
+                    return cand
+
+        return ""
+
     def open(self) -> None:
         if self._fd is not None:
             return
-        port = self.port
-        by_id = "/dev/serial/by-id/usb-Bertec_Corporation_AM6817-E-if00-port0"
-        if not os.path.exists(port) and os.path.exists(by_id):
-            port = os.path.realpath(by_id)
+        port = self._resolve_device_path()
+        if not port:
+            raise RuntimeError(
+                "No Bertec AM6817 USB device found (refusing to open non-Bertec serial port)"
+            )
+        self.port = port
         fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         attrs = termios.tcgetattr(fd)
         attrs[0] = 0  # iflag: raw
