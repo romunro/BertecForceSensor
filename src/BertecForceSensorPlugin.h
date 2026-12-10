@@ -53,6 +53,9 @@ private:
   double sample_age_ms_ = 0.0;
   std::chrono::steady_clock::time_point last_sample_timestamp_{};
   sva::ForceVecd wrench_ = sva::ForceVecd::Zero();
+  sva::ForceVecd avg_wrench_ = sva::ForceVecd::Zero();
+  sva::ForceVecd peak_wrench_ = sva::ForceVecd::Zero();
+  uint64_t batch_size_ = 0;
   uint64_t sample_count_ = 0;
   uint64_t dropped_frames_ = 0;
   uint64_t corrupted_frames_ = 0;

@@ -47,10 +47,6 @@ void BertecForceSensor::init(mc_control::MCGlobalController & controller, const 
 
   device_ = std::make_unique<bertec::BertecAM6817>(port_);
   device_->setMaxRangeMultiplier(max_range_multiplier_);
-  if(!preserve_all_frames_)
-  {
-    device_->setQueueCapacity(0);
-  }
   try
   {
     device_->open();
@@ -119,6 +115,8 @@ void BertecForceSensor::before(mc_control::MCGlobalController & controller)
     registerDatastore(controller);
   }
   ctl.datastore().assign<sva::ForceVecd>(datastore_prefix_ + "::wrench", wrench_);
+  ctl.datastore().assign<sva::ForceVecd>(datastore_prefix_ + "::avg_wrench", avg_wrench_);
+  ctl.datastore().assign<sva::ForceVecd>(datastore_prefix_ + "::peak_wrench", peak_wrench_);
   ctl.datastore().assign<bool>(datastore_prefix_ + "::connected", connected_ && !stale_);
   ctl.datastore().assign<bool>(datastore_prefix_ + "::stale", stale_);
 
@@ -150,39 +148,39 @@ void BertecForceSensor::after(mc_control::MCGlobalController & /*controller*/) {
 
 void BertecForceSensor::updateWrench()
 {
+  auto toForceVec = [](const std::array<double, 6> & w) {
+    return sva::ForceVecd(Eigen::Vector3d(w[3], w[4], w[5]), Eigen::Vector3d(w[0], w[1], w[2]));
+  };
+
   if(!device_)
   {
     connected_ = false;
     stale_ = true;
+    batch_size_ = 0;
     if(zero_on_stale_)
     {
       wrench_ = sva::ForceVecd::Zero();
+      avg_wrench_ = sva::ForceVecd::Zero();
+      peak_wrench_ = sva::ForceVecd::Zero();
     }
     return;
   }
 
-  bertec::Sample s{};
-  bool has_new_sample = false;
-  if(preserve_all_frames_)
-  {
-    has_new_sample = device_->popNextSample(s, max_queue_backlog_);
-    queued_samples_ = static_cast<uint64_t>(device_->queuedSamples());
-    discarded_samples_ = device_->discardedSamples();
-  }
-  else
-  {
-    s = device_->latestSample();
-    has_new_sample = (s.sample_count > 0);
-    queued_samples_ = 0;
-    discarded_samples_ = 0;
-  }
+  // Always drain all newly arrived 1 kHz samples since the previous tick so we:
+  // 1) Never build up FIFO latency (control & watchdog always use the newest <1 ms sample),
+  // 2) Compute exact per-tick average and peak wrenches across every 1 kHz frame.
+  const auto batch = device_->popSamples(0);
+  const bertec::Sample latest = batch.empty() ? device_->latestSample() : batch.back();
+  batch_size_ = static_cast<uint64_t>(batch.size());
+  queued_samples_ = static_cast<uint64_t>(device_->queuedSamples());
+  discarded_samples_ = device_->discardedSamples();
 
-  if(has_new_sample)
+  if(latest.sample_count > 0)
   {
-    sample_count_ = s.sample_count;
-    dropped_frames_ = s.dropped_frames;
-    corrupted_frames_ = s.corrupted_frames;
-    last_sample_timestamp_ = s.timestamp;
+    sample_count_ = latest.sample_count;
+    dropped_frames_ = latest.dropped_frames;
+    corrupted_frames_ = latest.corrupted_frames;
+    last_sample_timestamp_ = latest.timestamp;
   }
 
   if(sample_count_ == 0)
@@ -192,6 +190,8 @@ void BertecForceSensor::updateWrench()
     if(zero_on_stale_)
     {
       wrench_ = sva::ForceVecd::Zero();
+      avg_wrench_ = sva::ForceVecd::Zero();
+      peak_wrench_ = sva::ForceVecd::Zero();
     }
     return;
   }
@@ -215,6 +215,8 @@ void BertecForceSensor::updateWrench()
     if(zero_on_stale_)
     {
       wrench_ = sva::ForceVecd::Zero();
+      avg_wrench_ = sva::ForceVecd::Zero();
+      peak_wrench_ = sva::ForceVecd::Zero();
     }
     return;
   }
@@ -222,22 +224,51 @@ void BertecForceSensor::updateWrench()
   if(stale_warned_)
   {
     mc_rtc::log::success("[BertecForceSensor] Sensor stream recovered on {} (reconnects: {}, age: {:.2f} ms)",
-                         device_->activePort(), s.reconnect_count, sample_age_ms_);
+                         device_->activePort(), latest.reconnect_count, sample_age_ms_);
     stale_warned_ = false;
   }
   connected_ = true;
   stale_ = false;
 
-  if(has_new_sample)
+  wrench_ = toForceVec(latest.wrench);
+
+  if(!batch.empty())
   {
-    wrench_ = sva::ForceVecd(Eigen::Vector3d(s.wrench[3], s.wrench[4], s.wrench[5]),
-                             Eigen::Vector3d(s.wrench[0], s.wrench[1], s.wrench[2]));
-    if(log_raw_)
+    std::array<double, 6> sum{};
+    double max_f2 = -1.0;
+    const bertec::Sample * peak_ptr = &batch.back();
+    for(const auto & s : batch)
     {
-      for(Eigen::Index i = 0; i < 8; ++i)
+      for(std::size_t k = 0; k < 6; ++k)
       {
-        raw_adc_(i) = static_cast<double>(s.raw[static_cast<std::size_t>(i)]);
+        sum[k] += s.wrench[k];
       }
+      const double f2 = s.wrench[0] * s.wrench[0] + s.wrench[1] * s.wrench[1] + s.wrench[2] * s.wrench[2];
+      if(f2 > max_f2)
+      {
+        max_f2 = f2;
+        peak_ptr = &s;
+      }
+    }
+    const double inv_n = 1.0 / static_cast<double>(batch.size());
+    for(std::size_t k = 0; k < 6; ++k)
+    {
+      sum[k] *= inv_n;
+    }
+    avg_wrench_ = toForceVec(sum);
+    peak_wrench_ = toForceVec(peak_ptr->wrench);
+  }
+  else
+  {
+    avg_wrench_ = wrench_;
+    peak_wrench_ = wrench_;
+  }
+
+  if(log_raw_)
+  {
+    for(Eigen::Index i = 0; i < 8; ++i)
+    {
+      raw_adc_(i) = static_cast<double>(latest.raw[static_cast<std::size_t>(i)]);
     }
   }
 }
@@ -248,6 +279,14 @@ void BertecForceSensor::registerDatastore(mc_control::MCGlobalController & contr
   if(!ds.has(datastore_prefix_ + "::wrench"))
   {
     ds.make<sva::ForceVecd>(datastore_prefix_ + "::wrench", wrench_);
+  }
+  if(!ds.has(datastore_prefix_ + "::avg_wrench"))
+  {
+    ds.make<sva::ForceVecd>(datastore_prefix_ + "::avg_wrench", avg_wrench_);
+  }
+  if(!ds.has(datastore_prefix_ + "::peak_wrench"))
+  {
+    ds.make<sva::ForceVecd>(datastore_prefix_ + "::peak_wrench", peak_wrench_);
   }
   if(!ds.has(datastore_prefix_ + "::connected"))
   {
@@ -272,6 +311,9 @@ void BertecForceSensor::addLog(mc_control::MCGlobalController & controller)
 {
   auto & logger = controller.controller().logger();
   logger.addLogEntry(sensor_name_ + "_wrench", [this]() -> const sva::ForceVecd & { return wrench_; });
+  logger.addLogEntry(sensor_name_ + "_avg_wrench", [this]() -> const sva::ForceVecd & { return avg_wrench_; });
+  logger.addLogEntry(sensor_name_ + "_peak_wrench", [this]() -> const sva::ForceVecd & { return peak_wrench_; });
+  logger.addLogEntry(sensor_name_ + "_batch_size", [this]() { return batch_size_; });
   logger.addLogEntry(sensor_name_ + "_sample_count", [this]() { return sample_count_; });
   logger.addLogEntry(sensor_name_ + "_dropped_frames", [this]() { return dropped_frames_; });
   logger.addLogEntry(sensor_name_ + "_corrupted_frames", [this]() { return corrupted_frames_; });
